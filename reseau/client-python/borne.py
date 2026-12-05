@@ -44,7 +44,8 @@ class Borne:
         if not reponse.endswith("\n"):
             # 1024 caractères sans fin de ligne : ce n'est pas notre serveur, on n'en lit pas plus
             raise ErreurProtocole("réponse de plus de %d caractères" % TAILLE_MAX_LIGNE)
-        reponse = reponse.rstrip("\n")
+        # netcat sous Windows termine ses lignes par \r\n
+        reponse = reponse.rstrip("\r\n")
         print("<-", reponse)
         statut, _, reste = reponse.partition(" ")
         return statut == "OK", reste
