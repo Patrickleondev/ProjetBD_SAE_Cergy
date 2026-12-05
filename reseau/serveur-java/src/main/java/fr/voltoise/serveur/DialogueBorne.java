@@ -10,13 +10,23 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 // Une instance par borne connectee, executee dans son propre thread.
 public class DialogueBorne implements Runnable {
 
     private static final int TAILLE_MAX_LIGNE = 1024;
     private static final int INACTIVITE_MAX_MS = 5 * 60 * 1000;
+    // une borne dit HELLO des sa connexion : une connexion muette ne garde pas sa place 5 minutes
+    // (30 s laissent le temps de taper HELLO a la main dans netcat)
+    private static final int DELAI_HELLO_MS = 30 * 1000;
+    // au-dela, le client n'est pas une borne (ou essaie des numeros de badge) : on coupe
+    private static final int MAX_ERREURS_DE_SUITE = 5;
+    private static final BigDecimal ENERGIE_MAX = new BigDecimal("300");
     private static final Set<String> ETATS_AUTORISES = Set.of("libre", "hors_service", "maintenance");
+
+    // codes des bornes identifiees en ce moment : une borne = une seule connexion
+    private static final Set<String> bornesConnectees = ConcurrentHashMap.newKeySet();
 
     private final Socket socket;
     private final int numero;
@@ -31,6 +41,8 @@ public class DialogueBorne implements Runnable {
     private String codeBorne;
     private int sessionEnCours = 0;     // 0 = pas de charge
     private int badgeEnCours = 0;
+    private int erreursDeSuite = 0;
+    private long limiteHello;           // instant ou la borne aurait du s'identifier
 
     DialogueBorne(Socket socket, int numero) {
         this.socket = socket;
@@ -42,7 +54,8 @@ public class DialogueBorne implements Runnable {
     public void run() {
         log("connexion de " + origine);
         try (socket) {
-            socket.setSoTimeout(INACTIVITE_MAX_MS);
+            limiteHello = System.currentTimeMillis() + DELAI_HELLO_MS;
+            socket.setSoTimeout(DELAI_HELLO_MS);
             in = socket.getInputStream();
             out = socket.getOutputStream();
             // try-with-resources ferme avant catch et finally : libererBorne()
@@ -53,13 +66,17 @@ public class DialogueBorne implements Runnable {
                     dialoguer();
                 } finally {
                     libererBorne();
+                    if (borne != null) {
+                        bornesConnectees.remove(codeBorne);
+                    }
                 }
             } catch (SQLException e) {
                 log("base inaccessible : " + e.getMessage());
                 envoyer("ERR 503 service indisponible");
             }
         } catch (SocketTimeoutException e) {
-            log("inactivite trop longue, fermeture");
+            log(borne == null ? "pas de HELLO en " + DELAI_HELLO_MS / 1000 + " s, fermeture"
+                              : "inactivite trop longue, fermeture");
         } catch (IOException e) {
             log("connexion perdue : " + e.getMessage());
         }
@@ -67,41 +84,61 @@ public class DialogueBorne implements Runnable {
     }
 
     private void dialoguer() throws IOException {
+        try {
+            dialoguerSansDelai();
+        } catch (SocketTimeoutException e) {
+            // on previent avant de fermer : le client sait pourquoi il est coupe
+            envoyer(borne == null ? "ERR 408 pas de HELLO en " + DELAI_HELLO_MS / 1000 + " s"
+                                  : "ERR 408 inactivite trop longue");
+            throw e;
+        }
+    }
+
+    private void dialoguerSansDelai() throws IOException {
         String ligne;
         while ((ligne = lireLigne()) != null) {
-            log("<- " + ligne);
+            // les caracteres de controle sont remplaces : une ligne recue ne peut ni
+            // abimer le journal ni y faire croire a une fausse ligne
+            log("<- " + ligne.replaceAll("\\p{Cntrl}", "?"));
             String[] mots = ligne.trim().split("\\s+");
             String commande = mots[0].toUpperCase();
 
             if (!commande.equals("HELLO") && !commande.equals("BYE") && borne == null) {
                 envoyer("ERR 403 identification requise");
-                continue;
+            } else if (!traiter(commande, mots)) {
+                return;
             }
-
-            try {
-                boolean continuer = switch (commande) {
-                    case "HELLO"  -> hello(mots);
-                    case "START"  -> start(mots);
-                    case "STOP"   -> stop(mots);
-                    case "PAYE"   -> paye(mots);
-                    case "TARIF"  -> tarif();
-                    case "STATUS" -> status(mots);
-                    case "BYE"    -> bye();
-                    default -> {
-                        envoyer("ERR 400 commande inconnue");
-                        yield true;
-                    }
-                };
-                if (!continuer) {
-                    return;
-                }
-            } catch (SQLException e) {
-                // le detail reste dans le log du serveur, jamais chez le client
-                log("erreur SQL : " + e.getMessage());
-                envoyer("ERR 500 erreur interne");
+            if (erreursDeSuite >= MAX_ERREURS_DE_SUITE) {
+                envoyer("ERR 429 trop d'erreurs, fermeture");
+                return;
             }
         }
         log("la borne a ferme la connexion sans BYE");
+    }
+
+    // Execute une commande ; renvoie false quand le dialogue doit s'arreter.
+    private boolean traiter(String commande, String[] mots) throws IOException {
+        try {
+            boolean continuer = switch (commande) {
+                case "HELLO"  -> hello(mots);
+                case "START"  -> start(mots);
+                case "STOP"   -> stop(mots);
+                case "PAYE"   -> paye(mots);
+                case "TARIF"  -> tarif();
+                case "STATUS" -> status(mots);
+                case "BYE"    -> bye();
+                default -> {
+                    envoyer("ERR 400 commande inconnue");
+                    yield true;
+                }
+            };
+            return continuer;
+        } catch (SQLException e) {
+            // le detail reste dans le log du serveur, jamais chez le client
+            log("erreur SQL : " + e.getMessage());
+            envoyer("ERR 500 erreur interne");
+            return true;
+        }
     }
 
     // HELLO <code_borne>
@@ -119,8 +156,14 @@ public class DialogueBorne implements Runnable {
             envoyer("ERR 401 borne inconnue");
             return false;
         }
+        // un 2e poste qui se presente avec le code d'une borne deja connectee est refuse
+        if (!bornesConnectees.add(mots[1])) {
+            envoyer("ERR 409 borne deja connectee");
+            return false;
+        }
         borne = trouvee;
         codeBorne = mots[1];
+        socket.setSoTimeout(INACTIVITE_MAX_MS);
         base.signalerCommunication(borne.id());
         envoyer("OK " + numero + " " + borne.etat());
         return true;
@@ -169,8 +212,9 @@ public class DialogueBorne implements Runnable {
         } catch (NumberFormatException e) {
             energie = null;
         }
-        if (energie == null || energie.signum() < 0 || energie.compareTo(new BigDecimal("9999")) >= 0) {
-            envoyer("ERR 400 usage : STOP <energie_kwh>");
+        // au-dela de 300 kWh, la base refuserait (CHECK) : on le dit au client au lieu d'un ERR 500
+        if (energie == null || energie.signum() < 0 || energie.compareTo(ENERGIE_MAX) > 0) {
+            envoyer("ERR 400 usage : STOP <energie_kwh>, de 0 a 300");
             return true;
         }
         BigDecimal montant = base.fermerSession(sessionEnCours, borne.id(), badgeEnCours, energie);
@@ -248,7 +292,19 @@ public class DialogueBorne implements Runnable {
     private String lireLigne() throws IOException {
         ByteArrayOutputStream tampon = new ByteArrayOutputStream();
         int octet;
-        while ((octet = in.read()) != -1) {
+        while (true) {
+            // avant HELLO, le delai court depuis la connexion et pas depuis le dernier octet :
+            // envoyer un octet de temps en temps ne permet pas de garder la place
+            if (borne == null) {
+                long reste = limiteHello - System.currentTimeMillis();
+                if (reste <= 0) {
+                    throw new SocketTimeoutException("pas de HELLO");
+                }
+                socket.setSoTimeout((int) reste);
+            }
+            if ((octet = in.read()) == -1) {
+                break;
+            }
             if (octet == '\n') {
                 String ligne = tampon.toString(StandardCharsets.UTF_8);
                 // netcat sous Windows envoie \r\n
@@ -271,6 +327,7 @@ public class DialogueBorne implements Runnable {
     }
 
     private void envoyer(String message) throws IOException {
+        erreursDeSuite = message.startsWith("ERR") ? erreursDeSuite + 1 : 0;
         out.write((message + "\n").getBytes(StandardCharsets.UTF_8));
         out.flush();
         log("-> " + message);

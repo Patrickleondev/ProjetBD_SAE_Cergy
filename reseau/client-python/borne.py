@@ -14,12 +14,25 @@ import time
 TAILLE_MAX_LIGNE = 1024
 
 
+class ErreurProtocole(Exception):
+    """Le serveur a répondu quelque chose qui ne respecte pas le protocole."""
+
+
+def champs(reste, motif):
+    """Découpe une réponse OK selon son format ; refuse une réponse mal formée."""
+    m = re.fullmatch(motif, reste)
+    if not m:
+        raise ErreurProtocole("réponse inattendue du serveur : " + reste[:80])
+    return m.groups()
+
+
 class Borne:
     def __init__(self, hote, port, code, delai=10):
         self.code = code
         self.sock = socket.create_connection((hote, port), timeout=delai)
-        # makefile lit ligne par ligne : TCP ne garde pas les frontières de messages
-        self.flux = self.sock.makefile("r", encoding="utf-8", newline="\n")
+        # makefile lit ligne par ligne : TCP ne garde pas les frontières de messages ;
+        # errors="replace" : un octet qui n'est pas de l'UTF-8 ne fait pas planter la borne
+        self.flux = self.sock.makefile("r", encoding="utf-8", errors="replace", newline="\n")
 
     def envoyer(self, message):
         """Envoie une ligne et renvoie (ok, reste de la réponse)."""
@@ -28,6 +41,9 @@ class Borne:
         reponse = self.flux.readline(TAILLE_MAX_LIGNE)
         if not reponse:
             raise ConnectionError("le serveur a fermé la connexion")
+        if not reponse.endswith("\n"):
+            # 1024 caractères sans fin de ligne : ce n'est pas notre serveur, on n'en lit pas plus
+            raise ErreurProtocole("réponse de plus de %d caractères" % TAILLE_MAX_LIGNE)
         reponse = reponse.rstrip("\n")
         print("<-", reponse)
         statut, _, reste = reponse.partition(" ")
@@ -44,7 +60,7 @@ def charge_complete(borne, id_badge):
         print("borne refusée par le serveur, arrêt")
         return
 
-    etat = reponse.split()[1]
+    _, etat = champs(reponse, r"(\d+) ([a-z_]+)")
     if etat != "libre":
         print("la borne est en état", etat, ": pas de charge possible")
         borne.envoyer("BYE")
@@ -66,7 +82,7 @@ def charge_complete(borne, id_badge):
     borne.envoyer("TARIF")
     ok, reponse = borne.envoyer("STOP %s" % energie)
     if ok:
-        id_session, montant, mode = reponse.split()
+        id_session, montant, mode = champs(reponse, r"(\d+) (\d+\.\d{2}) (CB|FACTURE)")
         print("session %s terminée, %s kWh, %s euros" % (id_session, energie, montant))
         if mode == "CB":
             # particulier : le terminal de paiement de la borne encaisse, puis on prévient le serveur
@@ -148,6 +164,9 @@ def main():
     except (ConnectionError, socket.timeout) as e:
         print("connexion perdue :", e)
         sys.exit(2)
+    except ErreurProtocole as e:
+        print("arrêt :", e)
+        sys.exit(3)
     finally:
         borne.fermer()
 

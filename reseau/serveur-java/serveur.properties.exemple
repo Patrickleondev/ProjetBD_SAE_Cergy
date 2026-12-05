@@ -2,6 +2,8 @@
 # Copier ce fichier en « serveur.properties » et remplir le mot de passe.
 # Le vrai serveur.properties n'est jamais envoyé sur GitHub (.gitignore).
 port=5000
+# connexions ouvertes en même temps depuis une même adresse IP (10 par défaut)
+max.par.ip=10
 
 # base locale (PostgreSQL 18, port 5433)
 db.url=jdbc:postgresql://localhost:5433/voltoise

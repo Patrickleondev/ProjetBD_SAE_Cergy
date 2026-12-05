@@ -41,7 +41,7 @@ Sans NetBeans (salle de TP) : `sh reseau/serveur-java/dist/lancer_serveur.sh`. A
 
 | Classe | Rôle |
 |---|---|
-| `ServeurBornes` | accepte les connexions, un thread par borne (50 au plus) |
+| `ServeurBornes` | accepte les connexions, un thread par borne (50 au plus, 10 par adresse IP) ; au-delà, refus immédiat |
 | `DialogueBorne` | le protocole : lit une ligne, répond, garde l'état de la borne |
 | `AccesBase` | tout le SQL, uniquement en `PreparedStatement` |
 
@@ -54,13 +54,15 @@ python borne.py CGY-01-B02 --badge 4      badge bloqué
 python borne.py CGY-01-B01 -i             mode interactif (chaque commande est vérifiée avant l'envoi)
 ```
 
+La borne vérifie aussi les réponses : une réponse de plus de 1024 caractères, mal formée ou qui n'est pas de l'UTF-8 arrête la borne avec un message clair (code de sortie 3), sans pile d'erreurs.
+
 ## 4. Protocole
 
 TCP, texte UTF-8, une commande par ligne terminée par `\n`. Réponse toujours `OK ...` ou `ERR <code> <message>`.
 
 | Commande | Réponse si succès | Erreurs possibles |
 |---|---|---|
-| `HELLO <code_borne>` | `OK <n° dialogue> <etat>` | 400, 401 (puis fermeture), 409 |
+| `HELLO <code_borne>` | `OK <n° dialogue> <etat>` | 400, 401 (puis fermeture), 409 déjà identifiée, 409 borne déjà connectée (puis fermeture) |
 | `TARIF` | `OK <prix_kwh> <prix_minute> <libellé>` | |
 | `START <id_badge>` | `OK <id_session>` | 400, 403 badge bloqué, 404, 409 |
 | `STOP <energie_kwh>` | `OK <id_session> <montant> CB\|FACTURE` | 400, 409 |
@@ -69,6 +71,8 @@ TCP, texte UTF-8, une commande par ligne terminée par `\n`. Réponse toujours `
 | `BYE` | `OK au revoir` puis fermeture | |
 
 Toute commande autre que `HELLO` ou `BYE` avant l'identification reçoit `ERR 403`.
+
+Réponses possibles à tout moment : `ERR 408` (pas de HELLO en 30 s, ou 5 minutes sans message), `ERR 413` (ligne trop longue), `ERR 429` (5 erreurs de suite), `ERR 500`, `ERR 503` ; chacune est suivie de la fermeture, sauf 500. À la connexion, le serveur peut répondre `ERR 503 serveur plein` ou `ERR 429 trop de connexions depuis <IP>` puis fermer.
 
 `TARIF` ne répond pas la même chose selon le moment : borne libre, tarif public ; charge en cours, tarif de l'abonnement du client.
 
@@ -80,10 +84,17 @@ Toute commande autre que `HELLO` ou `BYE` avant l'identification reçoit `ERR 40
 |---|---|
 | borne coupée en pleine charge | session passée `interrompue`, borne remise `libre` |
 | ligne de plus de 1024 octets | `ERR 413`, fermeture |
-| 5 minutes sans message | fermeture, même nettoyage |
+| connexion muette ou goutte à goutte avant HELLO | `ERR 408` après 30 s comptées depuis la connexion, fermeture |
+| 5 minutes sans message après HELLO | `ERR 408`, fermeture, même nettoyage |
+| 50 dialogues déjà en cours | `ERR 503 serveur plein` tout de suite, sans thread ni connexion à la base |
+| plus de 10 connexions depuis une même IP (`max.par.ip`) | `ERR 429`, fermeture |
+| 5 réponses d'erreur de suite | `ERR 429 trop d'erreurs`, fermeture |
+| un 2e poste se présente avec le code d'une borne connectée | `ERR 409 borne deja connectee`, fermeture |
+| octets de contrôle dans une ligne | remplacés par `?` dans le journal |
 | deux `START` en même temps sur une borne | `SELECT ... FOR UPDATE`, un seul passe |
 | base arrêtée | `ERR 503`, le serveur continue d'accepter |
 | erreur SQL | `ERR 500`, le détail reste dans le log serveur |
+| `STOP` de plus de 300 kWh | `ERR 400` (la base le refuserait aussi) |
 | port 5000 déjà pris au lancement | message « port 5000 deja utilise », arrêt propre |
 
 ## 6. Tester avec netcat
